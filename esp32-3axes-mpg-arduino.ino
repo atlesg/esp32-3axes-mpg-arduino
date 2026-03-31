@@ -12,56 +12,30 @@
 #define ENCODER_Z_B 34
 
 // Compliment A/B pulses to CNC controller
-#define OUT_A 19 // 2DN
-#define OUT_B 21 // 2PN
+#define OUT_MPG_A 19 // 2DN
+#define OUT_MPG_B 21 // 2PN
 
 // Define your ESP32 GPIOs connected to the Controller's Select Pins
-#define PIN_SELECT_X 14
-#define PIN_SELECT_Y 27
-#define PIN_SELECT_Z 26
+#define OUT_X_SEL 14
+#define OUT_Y_SEL 27
+#define OUT_Z_SEL 26
 
+/* --- LOGIC CONSTANTS --- */
 enum Axis { NONE, X_AXIS, Y_AXIS, Z_AXIS };
 Axis currentFocus = NONE;
-long lastMoveTime = 0;
-const int SWITCH_DELAY = 50; // ms
 
-// ENCODERS
+unsigned long lastMoveTime = 0;
+const unsigned long AXIS_HOLD_TIME = 2000; // Keep axis selected for 2s
+const int SWITCH_DELAY = 50;               // ms for Controller to sync
+
+/* --- GLOBALS --- */
 ESP32Encoder encoderX;
 ESP32Encoder encoderY;
 ESP32Encoder encoderZ;
-// Global variables to store the "last known" position
-long lastX = 0;
-long lastY = 0;
-long lastZ = 0;
 
-void allSelectPinsHigh() {
-  // Setting these HIGH turns OFF the optocoupler/transistor
-  // so the CNC controller sees no axis selected.
-  digitalWrite(PIN_SELECT_X, HIGH);
-  digitalWrite(PIN_SELECT_Y, HIGH);
-  digitalWrite(PIN_SELECT_Z, HIGH);
-}
+long lastX = 0, lastY = 0, lastZ = 0;
 
-void selectAxis(Axis requestedAxis) {
-  // First, ensure a clean state
-  allSelectPinsHigh();
-  delay(5); // Tiny debounce delay for the CNC controller's logic
-
-  switch (requestedAxis) {
-  case X_AXIS:
-    digitalWrite(PIN_SELECT_X, LOW); // Pull X pin to GND
-    break;
-  case Y_AXIS:
-    digitalWrite(PIN_SELECT_Y, LOW); // Pull Y pin to GND
-    break;
-  case Z_AXIS:
-    digitalWrite(PIN_SELECT_Z, LOW); // Pull Z pin to GND
-    break;
-  case NONE:
-    // Already handled by allSelectPinsHigh()
-    break;
-  }
-}
+/* --- HELPER FUNCTIONS --- */
 
 int getDeltaX() {
   long currentX = encoderX.getCount(); // Get raw hardware count
@@ -84,34 +58,109 @@ int getDeltaZ() {
   return delta;
 }
 
+void allSelectPinsHigh() {
+  // Setting these HIGH turns OFF the optocoupler/transistor
+  // so the CNC controller sees no axis selected.
+  digitalWrite(OUT_X_SEL, HIGH);
+  digitalWrite(OUT_Y_SEL, HIGH);
+  digitalWrite(OUT_Z_SEL, HIGH);
+}
+
+void selectAxis(Axis requestedAxis) {
+  // First, ensure a clean state
+  allSelectPinsHigh();
+  delay(5); // Tiny debounce delay for the CNC controller's logic
+
+  switch (requestedAxis) {
+  case X_AXIS:
+    digitalWrite(OUT_X_SEL, LOW); // Pull X pin to GND
+    break;
+  case Y_AXIS:
+    digitalWrite(OUT_Y_SEL, LOW); // Pull Y pin to GND
+    break;
+  case Z_AXIS:
+    digitalWrite(OUT_Z_SEL, LOW); // Pull Z pin to GND
+    break;
+  case NONE:
+    // Already handled by allSelectPinsHigh()
+    break;
+  }
+}
+
+void updateMPGOut(int valA, int valB) {
+  digitalWrite(OUT_MPG_A, valA);
+  digitalWrite(OUT_MPG_B, valB);
+}
+
 void generateQuadratureOutput(int delta) {
   int steps = abs(delta);
-  bool direction = (delta > 0);
+  bool forward = (delta > 0);
 
   for (int i = 0; i < steps; i++) {
-    if (direction) {
-      // Forward Sequence
-      digitalWrite(OUT_A, HIGH);
+    if (forward) {
+      updateMPGOut(HIGH, LOW);
       delayMicroseconds(100);
-      digitalWrite(OUT_B, HIGH);
+      updateMPGOut(HIGH, HIGH);
       delayMicroseconds(100);
-      digitalWrite(OUT_A, LOW);
+      updateMPGOut(LOW, HIGH);
       delayMicroseconds(100);
-      digitalWrite(OUT_B, LOW);
+      updateMPGOut(LOW, LOW);
       delayMicroseconds(100);
     } else {
-      // Reverse Sequence
-      digitalWrite(OUT_B, HIGH);
+      updateMPGOut(LOW, HIGH);
       delayMicroseconds(100);
-      digitalWrite(OUT_A, HIGH);
+      updateMPGOut(HIGH, HIGH);
       delayMicroseconds(100);
-      digitalWrite(OUT_B, LOW);
+      updateMPGOut(HIGH, LOW);
       delayMicroseconds(100);
-      digitalWrite(OUT_A, LOW);
+      updateMPGOut(LOW, LOW);
       delayMicroseconds(100);
     }
   }
 }
+
+void spoofController(Axis requestedAxis, int delta) {
+  if (requestedAxis != currentFocus) {
+    selectAxis(requestedAxis);
+    currentFocus = requestedAxis;
+    delay(SWITCH_DELAY);
+  }
+  generateQuadratureOutput(delta);
+}
+
+void handleMPG() {
+  int dx = getDeltaX();
+  int dy = getDeltaY();
+  int dz = getDeltaZ();
+
+  // Debug UART
+  if (dx != 0 || dy != 0 || dz != 0) {
+    Serial.print("X: ");
+    Serial.print(dx);
+    Serial.print(" Y: ");
+    Serial.print(dy);
+    Serial.print(" Z: ");
+    Serial.println(dz);
+  }
+
+  if (dx != 0) {
+    spoofController(X_AXIS, dx);
+    lastMoveTime = millis();
+  } else if (dy != 0) {
+    spoofController(Y_AXIS, dy);
+    lastMoveTime = millis();
+  } else if (dz != 0) {
+    spoofController(Z_AXIS, dz);
+    lastMoveTime = millis();
+  }
+  // Auto-release axis if idle
+  else if (currentFocus != NONE && (millis() - lastMoveTime > AXIS_HOLD_TIME)) {
+    allSelectPinsHigh();
+    currentFocus = NONE;
+  }
+}
+
+/* --- MAIN --- */
 
 void setup() {
   // Initialize Serial Communication
@@ -119,11 +168,11 @@ void setup() {
   Serial.println("Hello ESP32 MPG");
   // GPIO Outputs
   pinMode(LED_GREEN, OUTPUT);
-  pinMode(OUT_A, OUTPUT);
-  pinMode(OUT_B, OUTPUT);
-  pinMode(PIN_SELECT_X, OUTPUT);
-  pinMode(PIN_SELECT_Y, OUTPUT);
-  pinMode(PIN_SELECT_Z, OUTPUT);
+  pinMode(OUT_MPG_A, OUTPUT);
+  pinMode(OUT_MPG_B, OUTPUT);
+  pinMode(OUT_X_SEL, OUTPUT);
+  pinMode(OUT_Y_SEL, OUTPUT);
+  pinMode(OUT_Z_SEL, OUTPUT);
 
   allSelectPinsHigh();
   // GPIO Inputs
@@ -134,6 +183,9 @@ void setup() {
   pinMode(ENCODER_Z_A, INPUT);
   pinMode(ENCODER_Z_B, INPUT);
   // Note: Use pins that are NOT "input-only" (Avoid 34, 35, 36, 39)
+  // Initialize Encoders
+  // ESP32Encoder::useInternalWeakPullResistors = UP; // Only if encoders are
+  // Open-Collector
   encoderX.attachHalfQuad(ENCODER_X_A, ENCODER_X_B);
   encoderY.attachHalfQuad(ENCODER_Y_A, ENCODER_Y_B);
   encoderZ.attachHalfQuad(ENCODER_Z_A, ENCODER_Z_A);
@@ -147,48 +199,7 @@ void setup() {
 }
 
 void loop() {
-  // 1. Read all encoder deltas
-  int dx = getDeltaX();
-  int dy = getDeltaY();
-  int dz = getDeltaZ();
-
-  // Debugging: Print encoder values
-  if (dx != 0 || dy != 0 || dz != 0) {
-    Serial.print("X: ");
-    Serial.print(dx);
-    Serial.print(" Y: ");
-    Serial.print(dy);
-    Serial.print(" Z: ");
-    Serial.println(dz);
-  }
-
-  // 2. Determine which axis wants control
-  Axis requestedAxis = NONE;
-  int activeDelta = 0;
-
-  if (dx != 0) {
-    requestedAxis = X_AXIS;
-    activeDelta = dx;
-  } else if (dy != 0) {
-    requestedAxis = Y_AXIS;
-    activeDelta = dy;
-  } else if (dz != 0) {
-    requestedAxis = Z_AXIS;
-    activeDelta = dz;
-  }
-
-  // 3. Handle Axis Switching
-  if (requestedAxis != NONE) {
-    if (requestedAxis != currentFocus) {
-      allSelectPinsHigh();       // Deselect everything first
-      delay(10);                 // Safety gap
-      selectAxis(requestedAxis); // Pull X, Y, or Z select pin LOW
-      currentFocus = requestedAxis;
-      delay(SWITCH_DELAY); // Wait for CNC controller to "wake up" to new axis
-    }
-
-    // 4. Output the pulses to the CNC Controller
-    generateQuadratureOutput(activeDelta);
-    lastMoveTime = millis();
-  }
+  handleMPG();
+  // Small delay to prevent CPU thrashing, but keep it responsive
+  delay(1);
 }
